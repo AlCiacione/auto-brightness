@@ -18,6 +18,46 @@ const LUMA_LUCE: f32 = 180.0;
 const MIN: f32 = 15.0;
 const MAX: f32 = 100.0;
 const SOGLIA: u8 = 5; // sotto questa differenza non tocca lo schermo, evita sfarfallii
+const SOGLIA_SBLOCCO: f32 = 45.0; // variazione di luma per uscire dalla pausa manuale
+const CONFERME_SBLOCCO: u8 = 2; // letture consecutive oltre SOGLIA_SBLOCCO per evitare falsi sblocchi
+
+#[derive(Default)]
+struct Stato {
+    ultimo: Option<u8>,
+    pausa_luma: Option<f32>,
+    conferme: u8,
+}
+
+impl Stato {
+    fn aggiorna(&mut self, corrente: u8, luma: f32) -> Option<u8> {
+        if self.ultimo.is_some_and(|u| corrente != u) {
+            self.ultimo = Some(corrente);
+            self.pausa_luma = Some(luma);
+            self.conferme = 0;
+            return None;
+        }
+        if let Some(rif) = self.pausa_luma {
+            if (luma - rif).abs() >= SOGLIA_SBLOCCO {
+                self.conferme += 1;
+                if self.conferme < CONFERME_SBLOCCO {
+                    return None;
+                }
+                self.pausa_luma = None;
+                self.conferme = 0;
+            } else {
+                self.conferme = 0;
+                return None;
+            }
+        }
+        let obiettivo = curva(luma);
+        if corrente.abs_diff(obiettivo) >= SOGLIA {
+            Some(obiettivo)
+        } else {
+            self.ultimo = Some(corrente);
+            None
+        }
+    }
+}
 
 fn curva(luma: f32) -> u8 {
     let t = ((luma - LUMA_BUIO) / (LUMA_LUCE - LUMA_BUIO)).clamp(0.0, 1.0);
@@ -83,13 +123,34 @@ unsafe fn leggi_frame(source: &IMFMediaSource) -> Result<f32> {
     }
 }
 
-/// Imposta la luminosità del pannello interno (0..100).
-fn imposta_luminosita(livello: u8) -> Result<()> {
+unsafe fn connetti_wmi() -> Result<IWbemServices> {
     unsafe {
         let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
         let vuoto = BSTR::new();
         let svc = loc.ConnectServer(&"ROOT\\WMI".into(), &vuoto, &vuoto, &vuoto, 0, &vuoto, None)?;
         CoSetProxyBlanket(&svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, PCWSTR::null(), RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)?;
+        Ok(svc)
+    }
+}
+
+/// Legge la luminosità attuale del pannello interno (0..100).
+fn leggi_luminosita() -> Result<u8> {
+    unsafe {
+        let svc = connetti_wmi()?;
+        let lista = svc.ExecQuery(&"WQL".into(), &"SELECT CurrentBrightness FROM WmiMonitorBrightness".into(), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)?;
+        let (mut obj, mut n) = ([None], 0);
+        lista.Next(WBEM_INFINITE, &mut obj, &mut n).ok()?;
+        let obj = obj[0].take().ok_or(Error::from(HRESULT(WBEM_E_NOT_FOUND.0)))?;
+        let mut val = VARIANT::default();
+        obj.Get(w!("CurrentBrightness"), 0, &mut val, None, None)?;
+        i32::try_from(&val).map(|v| v.clamp(0, 100) as u8)
+    }
+}
+
+/// Imposta la luminosità del pannello interno (0..100).
+fn imposta_luminosita(livello: u8) -> Result<()> {
+    unsafe {
+        let svc = connetti_wmi()?;
 
         let query = "SELECT * FROM WmiMonitorBrightnessMethods".into();
         let lista = svc.ExecQuery(&"WQL".into(), &query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)?;
@@ -115,21 +176,25 @@ fn main() -> Result<()> {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
     }
-    let mut attuale: Option<u8> = None;
+    let mut stato = Stato::default();
     loop {
         // webcam occupata da un'altra app o assente: salta il giro
-        match misura() {
-            Ok(luma) => {
-                let obiettivo = curva(luma);
-                if attuale.is_none_or(|a| a.abs_diff(obiettivo) >= SOGLIA) {
+        match (leggi_luminosita(), misura()) {
+            (Ok(corrente), Ok(luma)) => {
+                if let Some(obiettivo) = stato.aggiorna(corrente, luma) {
                     match imposta_luminosita(obiettivo) {
-                        Ok(()) => attuale = Some(obiettivo),
+                        Ok(()) => stato.ultimo = Some(obiettivo),
                         Err(e) => println!("impostazione fallita: {e}"),
                     }
                 }
-                println!("luma {luma:.1} -> obiettivo {obiettivo}%  schermo {attuale:?}");
+                if let Some(rif) = stato.pausa_luma {
+                    println!("luma {luma:.1}  schermo {corrente}%  [in pausa, rif {rif:.1}, sblocco {}/{CONFERME_SBLOCCO}]", stato.conferme);
+                } else {
+                    println!("luma {luma:.1} -> obiettivo {}%  schermo {:?}", curva(luma), stato.ultimo);
+                }
             }
-            Err(e) => println!("misura fallita: {e}"),
+            (Err(e), _) => println!("lettura luminosità fallita: {e}"),
+            (_, Err(e)) => println!("misura fallita: {e}"),
         }
         thread::sleep(INTERVALLO);
     }
@@ -144,5 +209,47 @@ mod test {
         assert_eq!(curva(0.0), MIN as u8);
         assert_eq!(curva(255.0), MAX as u8);
         assert_eq!(curva((LUMA_BUIO + LUMA_LUCE) / 2.0), ((MIN + MAX) / 2.0).round() as u8);
+    }
+
+    #[test]
+    fn normale_e_inizializzazione_all_avvio() {
+        let mut s = Stato::default();
+        let target = curva(110.0);
+        // già entro SOGLIA all'avvio: non imposta ma memorizza `ultimo`
+        assert_eq!(s.aggiorna(target, 110.0), None);
+        assert_eq!(s.ultimo, Some(target));
+        // scarto >= SOGLIA: restituisce nuovo obiettivo
+        let nuovo = curva(180.0);
+        assert_eq!(s.aggiorna(target, 180.0), Some(nuovo));
+    }
+
+    #[test]
+    fn pausa_manuale_anche_di_uno_e_sblocco_con_conferme() {
+        let mut s = Stato { ultimo: Some(50), ..Default::default() };
+        // modifica manuale di +1: entra in pausa
+        assert_eq!(s.aggiorna(51, 45.0), None);
+        assert_eq!(s.pausa_luma, Some(45.0));
+        // jitter sotto soglia: resta in pausa
+        assert_eq!(s.aggiorna(51, 60.0), None);
+        assert_eq!(s.conferme, 0);
+        // singolo picco >= SOGLIA_SBLOCCO: conta 1/2, resta in pausa
+        assert_eq!(s.aggiorna(51, 100.0), None);
+        assert_eq!(s.conferme, 1);
+        // rientro sotto soglia: azzera conferme
+        assert_eq!(s.aggiorna(51, 50.0), None);
+        assert_eq!(s.conferme, 0);
+        // due letture consecutive >= SOGLIA_SBLOCCO: sblocca e applica curva(140.0)
+        assert_eq!(s.aggiorna(51, 140.0), None);
+        assert_eq!(s.aggiorna(51, 140.0), Some(curva(140.0)));
+        assert_eq!(s.pausa_luma, None);
+    }
+
+    #[test]
+    fn nuova_modifica_manuale_in_pausa_riaggiorna_riferimento() {
+        let mut s = Stato { ultimo: Some(51), pausa_luma: Some(45.0), conferme: 1 };
+        assert_eq!(s.aggiorna(50, 120.0), None);
+        assert_eq!(s.ultimo, Some(50));
+        assert_eq!(s.pausa_luma, Some(120.0));
+        assert_eq!(s.conferme, 0);
     }
 }
