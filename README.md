@@ -5,7 +5,7 @@ Lightweight Windows daemon (Rust) that uses your webcam as an ambient light sens
 ## How it works
 
 - Maps average frame luma (`LUMA_BUIO..LUMA_LUCE`) to screen brightness (`MIN..MAX` %).
-- **Manual override pause** (commit [`d90e121`](https://github.com/AlCiacione/luminosita-automatica/commit/d90e121), tag `v0.2`): if you change brightness manually (even by ±1%), auto-adjustment pauses and resumes only after 2 consecutive readings with an ambient luma shift ≥ `SOGLIA_SBLOCCO`.
+- **Manual override pause** (commit [`d90e121`](https://github.com/AlCiacione/auto-brightness/commit/d90e121), tag `v0.2`): if you change brightness manually (even by ±1%), auto-adjustment pauses and resumes only after 2 consecutive readings with an ambient luma shift ≥ `SOGLIA_SBLOCCO`.
 
 ## Usage & Calibration
 
